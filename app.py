@@ -1,0 +1,203 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import streamlit as st
+from PIL import Image
+
+APP_DIR = Path(__file__).parent
+OUTPUT_DIR = APP_DIR / "outputs"
+OUTPUT_DIR.mkdir(exist_ok=True)
+WORK_DIR = APP_DIR / ".work"
+WORK_DIR.mkdir(exist_ok=True)
+
+st.set_page_config(page_title="AI Video Agent", page_icon="🎬", layout="wide")
+st.title("🎬 AI Video Agent")
+st.caption("Plan a short video, prepare scene prompts, add your generated clips, and export a vertical MP4.")
+
+def clean_json(text):
+    text = text.strip()
+    text = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", text)
+    text = re.sub(r"\s*\x60\x60\x60$", "", text)
+    return json.loads(text)
+
+def make_prompt(topic, duration, style, audience):
+    count = duration // 5
+    return f"""
+Create a production-ready short-form educational video package as valid JSON only.
+Topic: {topic}
+Target duration: {duration} seconds. Make exactly {count} scenes, each exactly 5 seconds.
+Format: vertical 9:16, 1080x1920.
+Visual style: {style}
+Audience: {audience}
+Return this schema:
+{{
+ "title": "short compelling title",
+ "hook": "one-sentence opening hook",
+ "voiceover": "complete narration, about 130-190 words for 75-90 seconds; scale to duration",
+ "scenes": [
+  {{
+   "scene": 1,
+   "start": "00:00",
+   "end": "00:05",
+   "narration": "the exact narration for this scene",
+   "visual": "what viewers see",
+   "image_prompt": "detailed vertical image-generation prompt, consistent visual style",
+   "video_prompt": "5-second image-to-video motion prompt for Tencent Hunyuan"
+  }}
+ ],
+ "description": "short platform description",
+ "hashtags": ["#..."]
+}}
+Rules: factual claims should be cautious and not invented; make the hook immediate; avoid filler; narration must match the scene sequence; no on-screen captions or sound effects in video prompts; no copyrighted characters or copied scripts. Ensure exactly {count} scenes and valid JSON.
+"""
+
+def generate_package(topic, duration, style, audience, api_key):
+    from google import genai
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=make_prompt(topic, duration, style, audience),
+        config={"response_mime_type": "application/json", "temperature": 0.7},
+    )
+    data = clean_json(response.text)
+    if len(data.get("scenes", [])) != duration // 5:
+        raise ValueError(f"Expected {duration // 5} scenes but received {len(data.get('scenes', []))}. Try again.")
+    return data
+
+def ffmpeg_path():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        found = shutil.which("ffmpeg")
+        if not found:
+            raise RuntimeError("FFmpeg was not found. Install dependencies again.")
+        return found
+
+def run_cmd(args):
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout)[-3000:])
+
+def build_video(scene_files, output_path, voice_path=None):
+    ffmpeg = ffmpeg_path()
+    temp = Path(tempfile.mkdtemp(dir=WORK_DIR))
+    normalized = []
+    try:
+        for idx, source in enumerate(scene_files, 1):
+            source = Path(source)
+            target = temp / f"scene_{idx:03d}.mp4"
+            if source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                args = [ffmpeg, "-y", "-loop", "1", "-i", str(source), "-t", "5",
+                        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p",
+                        "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(target)]
+            else:
+                args = [ffmpeg, "-y", "-i", str(source), "-t", "5",
+                        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p",
+                        "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart", str(target)]
+            run_cmd(args)
+            normalized.append(target)
+        concat_file = temp / "concat.txt"
+        concat_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in normalized))
+        silent = temp / "silent.mp4"
+        run_cmd([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                 "-c", "copy", str(silent)])
+        if voice_path:
+            run_cmd([ffmpeg, "-y", "-i", str(silent), "-i", str(voice_path),
+                     "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                     "-shortest", "-movflags", "+faststart", str(output_path)])
+        else:
+            shutil.copy2(silent, output_path)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+if "package" not in st.session_state:
+    st.session_state.package = None
+
+with st.sidebar:
+    st.header("Video settings")
+    duration = st.select_slider("Video length", options=[30, 45, 60, 75, 90], value=75)
+    style = st.selectbox("Visual style", ["Cinematic educational animation", "Clean 2D vector animation", "Documentary realism", "3D animated film"])
+    audience = st.selectbox("Audience", ["General English-speaking audience", "Teen and young adult audience", "Curious science and history viewers"])
+    st.caption(f"{duration // 5} scenes · 5 seconds each · 9:16 vertical")
+
+topic = st.text_input("What should the video be about?", placeholder="Example: Why Roman concrete can last for thousands of years")
+api_key = st.text_input("Gemini API key (optional until script generation)", type="password", help="Add your own Google AI Studio API key. Keep it private; never paste it into a public repository.")
+if st.button("✨ Generate script and scene prompts", type="primary", disabled=not topic.strip()):
+    if not api_key:
+        st.error("Add a Gemini API key to generate the script. You can get one from Google AI Studio.")
+    else:
+        with st.spinner("Writing the video package..."):
+            try:
+                st.session_state.package = generate_package(topic, duration, style, audience, api_key)
+                st.success("Production package created.")
+            except Exception as e:
+                st.error(f"Generation failed: {e}")
+
+data = st.session_state.package
+if data:
+    st.divider()
+    st.subheader(data.get("title", "Your video"))
+    st.markdown("**Hook**")
+    st.write(data.get("hook", ""))
+    st.markdown("**Voiceover script**")
+    st.text_area("Copy-ready narration", data.get("voiceover", ""), height=180)
+    st.markdown("**Scene-by-scene prompts**")
+    for scene in data.get("scenes", []):
+        with st.expander(f"Scene {scene.get('scene')} · {scene.get('start')}–{scene.get('end')}"):
+            st.markdown("**Narration**")
+            st.write(scene.get("narration", ""))
+            st.markdown("**Visual**")
+            st.write(scene.get("visual", ""))
+            st.markdown("**Image prompt**")
+            st.code(scene.get("image_prompt", ""), language="text")
+            st.markdown("**Tencent Hunyuan video prompt (5 sec)**")
+            st.code(scene.get("video_prompt", ""), language="text")
+    st.markdown("**Description and hashtags**")
+    st.write(data.get("description", ""))
+    st.write(" ".join(data.get("hashtags", [])))
+    package_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    st.download_button("⬇️ Download production package (JSON)", package_bytes, file_name="video_package.json", mime="application/json")
+
+    st.divider()
+    st.header("Build the MP4")
+    st.write("Upload your Tencent Hunyuan scene clips, or still images, in scene order. Name them scene_01.mp4, scene_02.mp4, etc. Each uploaded scene is trimmed to 5 seconds and fitted to 9:16.")
+    uploads = st.file_uploader("Upload scene clips/images in order", type=["mp4", "mov", "webm", "png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
+    voice = st.file_uploader("Optional voiceover audio", type=["mp3", "wav", "m4a", "aac"])
+    if uploads:
+        st.caption(f"{len(uploads)} files uploaded. Expected: {len(data.get('scenes', []))} scenes.")
+    if st.button("🎞️ Assemble finished MP4", disabled=not uploads):
+        expected = len(data.get("scenes", []))
+        if len(uploads) != expected:
+            st.error(f"This package needs {expected} scenes. You uploaded {len(uploads)}.")
+        else:
+            with st.spinner("Rendering your vertical MP4..."):
+                try:
+                    paths = []
+                    for i, upload in enumerate(uploads, 1):
+                        suffix = Path(upload.name).suffix.lower()
+                        p = WORK_DIR / f"input_{i:03d}{suffix}"
+                        p.write_bytes(upload.getbuffer())
+                        paths.append(p)
+                    voice_path = None
+                    if voice:
+                        voice_path = WORK_DIR / ("voiceover" + Path(voice.name).suffix.lower())
+                        voice_path.write_bytes(voice.getbuffer())
+                    out = OUTPUT_DIR / "final_video.mp4"
+                    build_video(paths, out, voice_path)
+                    st.success("MP4 exported.")
+                    st.video(str(out))
+                    st.download_button("⬇️ Download final MP4", out.read_bytes(), file_name="final_video.mp4", mime="video/mp4")
+                except Exception as e:
+                    st.error(f"Export failed: {e}")
+else:
+    st.info("Start by entering a topic and generating your script. The app then guides you through the MP4 assembly step.")
+
+st.divider()
+st.caption("This first version generates scripts and prompts with Gemini, then assembles clips/images you provide into an MP4. It does not yet call Tencent Hunyuan automatically; that requires an available video-generation API and credentials.")
