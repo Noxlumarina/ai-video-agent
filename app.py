@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -7,7 +6,6 @@ import tempfile
 from pathlib import Path
 
 import streamlit as st
-from PIL import Image
 
 APP_DIR = Path(__file__).parent
 OUTPUT_DIR = APP_DIR / "outputs"
@@ -17,7 +15,7 @@ WORK_DIR.mkdir(exist_ok=True)
 
 st.set_page_config(page_title="AI Video Agent", page_icon="🎬", layout="wide")
 st.title("🎬 AI Video Agent")
-st.caption("Plan a short video, prepare scene prompts, add your generated clips, and export a vertical MP4.")
+st.caption("Use Gemini in your browser to write the package, then bring it here to prepare scenes and export an MP4.")
 
 def clean_json(text):
     text = text.strip()
@@ -28,45 +26,60 @@ def clean_json(text):
 def make_prompt(topic, duration, style, audience):
     count = duration // 5
     return f"""
-Create a production-ready short-form educational video package as valid JSON only.
+Create a production-ready short-form educational video package as VALID JSON ONLY.
+Do not use Markdown fences or add explanations before or after the JSON.
+
 Topic: {topic}
 Target duration: {duration} seconds. Make exactly {count} scenes, each exactly 5 seconds.
 Format: vertical 9:16, 1080x1920.
 Visual style: {style}
 Audience: {audience}
-Return this schema:
+
+Return this exact schema:
 {{
- "title": "short compelling title",
- "hook": "one-sentence opening hook",
- "voiceover": "complete narration, about 130-190 words for 75-90 seconds; scale to duration",
- "scenes": [
-  {{
-   "scene": 1,
-   "start": "00:00",
-   "end": "00:05",
-   "narration": "the exact narration for this scene",
-   "visual": "what viewers see",
-   "image_prompt": "detailed vertical image-generation prompt, consistent visual style",
-   "video_prompt": "5-second image-to-video motion prompt for Tencent Hunyuan"
-  }}
- ],
- "description": "short platform description",
- "hashtags": ["#..."]
+  "title": "short compelling title",
+  "hook": "one-sentence opening hook",
+  "voiceover": "complete narration, scaled to the target duration",
+  "scenes": [
+    {{
+      "scene": 1,
+      "start": "00:00",
+      "end": "00:05",
+      "narration": "the exact narration for this scene",
+      "visual": "what viewers see",
+      "image_prompt": "detailed vertical image-generation prompt, consistent visual style",
+      "video_prompt": "5-second image-to-video motion prompt for Tencent Hunyuan"
+    }}
+  ],
+  "description": "short platform description",
+  "hashtags": ["#example"]
 }}
-Rules: factual claims should be cautious and not invented; make the hook immediate; avoid filler; narration must match the scene sequence; no on-screen captions or sound effects in video prompts; no copyrighted characters or copied scripts. Ensure exactly {count} scenes and valid JSON.
+
+Rules:
+- Include exactly {count} scenes, each with a 5-second time range.
+- Make the hook immediate and avoid filler.
+- Narration must match the scene sequence and target duration.
+- Be careful with factual claims; do not invent facts or statistics.
+- No on-screen captions or sound effects in video prompts.
+- Use original content; do not copy scripts or use copyrighted characters.
+- Return valid JSON that can be parsed by Python.
 """
 
-def generate_package(topic, duration, style, audience, api_key):
-    from google import genai
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=make_prompt(topic, duration, style, audience),
-        config={"response_mime_type": "application/json", "temperature": 0.7},
-    )
-    data = clean_json(response.text)
-    if len(data.get("scenes", [])) != duration // 5:
-        raise ValueError(f"Expected {duration // 5} scenes but received {len(data.get('scenes', []))}. Try again.")
+def validate_package(data, duration):
+    if not isinstance(data, dict):
+        raise ValueError("The pasted result must be a JSON object.")
+    scenes = data.get("scenes")
+    if not isinstance(scenes, list):
+        raise ValueError("The JSON needs a scenes array.")
+    expected = duration // 5
+    if len(scenes) != expected:
+        raise ValueError(f"This video needs {expected} scenes, but the pasted JSON has {len(scenes)}.")
+    for i, scene in enumerate(scenes, 1):
+        if not isinstance(scene, dict):
+            raise ValueError(f"Scene {i} is not formatted as an object.")
+        for field in ("narration", "visual", "image_prompt", "video_prompt"):
+            if not scene.get(field):
+                raise ValueError(f"Scene {i} is missing {field}.")
     return data
 
 def ffmpeg_path():
@@ -92,15 +105,15 @@ def build_video(scene_files, output_path, voice_path=None):
         for idx, source in enumerate(scene_files, 1):
             source = Path(source)
             target = temp / f"scene_{idx:03d}.mp4"
+            vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p"
             if source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
                 args = [ffmpeg, "-y", "-loop", "1", "-i", str(source), "-t", "5",
-                        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p",
-                        "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(target)]
+                        "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", str(target)]
             else:
-                args = [ffmpeg, "-y", "-i", str(source), "-t", "5",
-                        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p",
-                        "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                        "-movflags", "+faststart", str(target)]
+                args = [ffmpeg, "-y", "-i", str(source), "-t", "5", "-vf", vf,
+                        "-an", "-c:v", "libx264", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)]
             run_cmd(args)
             normalized.append(target)
         concat_file = temp / "concat.txt"
@@ -119,6 +132,8 @@ def build_video(scene_files, output_path, voice_path=None):
 
 if "package" not in st.session_state:
     st.session_state.package = None
+if "prompt" not in st.session_state:
+    st.session_state.prompt = ""
 
 with st.sidebar:
     st.header("Video settings")
@@ -127,18 +142,26 @@ with st.sidebar:
     audience = st.selectbox("Audience", ["General English-speaking audience", "Teen and young adult audience", "Curious science and history viewers"])
     st.caption(f"{duration // 5} scenes · 5 seconds each · 9:16 vertical")
 
+st.header("1. Create your Gemini prompt")
 topic = st.text_input("What should the video be about?", placeholder="Example: Why Roman concrete can last for thousands of years")
-api_key = st.text_input("Gemini API key (optional until script generation)", type="password", help="Add your own Google AI Studio API key. Keep it private; never paste it into a public repository.")
-if st.button("✨ Generate script and scene prompts", type="primary", disabled=not topic.strip()):
-    if not api_key:
-        st.error("Add a Gemini API key to generate the script. You can get one from Google AI Studio.")
-    else:
-        with st.spinner("Writing the video package..."):
-            try:
-                st.session_state.package = generate_package(topic, duration, style, audience, api_key)
-                st.success("Production package created.")
-            except Exception as e:
-                st.error(f"Generation failed: {e}")
+if st.button("✨ Create prompt for Gemini", type="primary", disabled=not topic.strip()):
+    st.session_state.prompt = make_prompt(topic.strip(), duration, style, audience)
+
+if st.session_state.prompt:
+    st.markdown("Open [Gemini](https://gemini.google.com/), start a chat, and paste this prompt. Then copy Gemini's complete JSON answer.")
+    st.code(st.session_state.prompt, language="text")
+
+st.divider()
+st.header("2. Paste Gemini's answer here")
+st.caption("Paste the complete JSON response from Gemini. You do not need an API key.")
+pasted = st.text_area("Gemini JSON response", height=240, placeholder='Paste the answer beginning with { and ending with }')
+if st.button("📥 Import script and scene prompts", disabled=not pasted.strip()):
+    try:
+        parsed = clean_json(pasted)
+        st.session_state.package = validate_package(parsed, duration)
+        st.success("Package imported successfully.")
+    except Exception as e:
+        st.error(f"Could not import that response: {e}. Ask Gemini to return valid JSON only, then copy it again.")
 
 data = st.session_state.package
 if data:
@@ -150,7 +173,7 @@ if data:
     st.text_area("Copy-ready narration", data.get("voiceover", ""), height=180)
     st.markdown("**Scene-by-scene prompts**")
     for scene in data.get("scenes", []):
-        with st.expander(f"Scene {scene.get('scene')} · {scene.get('start')}–{scene.get('end')}"):
+        with st.expander(f"Scene {scene.get('scene')} · {scene.get('start', '')}–{scene.get('end', '')}"):
             st.markdown("**Narration**")
             st.write(scene.get("narration", ""))
             st.markdown("**Visual**")
@@ -166,8 +189,8 @@ if data:
     st.download_button("⬇️ Download production package (JSON)", package_bytes, file_name="video_package.json", mime="application/json")
 
     st.divider()
-    st.header("Build the MP4")
-    st.write("Upload your Tencent Hunyuan scene clips, or still images, in scene order. Name them scene_01.mp4, scene_02.mp4, etc. Each uploaded scene is trimmed to 5 seconds and fitted to 9:16.")
+    st.header("3. Build the MP4")
+    st.write("Generate your 5-second clips in Tencent Hunyuan, then upload them here in scene order. You can also upload still images.")
     uploads = st.file_uploader("Upload scene clips/images in order", type=["mp4", "mov", "webm", "png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
     voice = st.file_uploader("Optional voiceover audio", type=["mp3", "wav", "m4a", "aac"])
     if uploads:
@@ -197,7 +220,7 @@ if data:
                 except Exception as e:
                     st.error(f"Export failed: {e}")
 else:
-    st.info("Start by entering a topic and generating your script. The app then guides you through the MP4 assembly step.")
+    st.info("Start by creating a Gemini prompt, paste Gemini's JSON answer, and import it. Then you can prepare scenes and assemble the MP4.")
 
 st.divider()
-st.caption("This first version generates scripts and prompts with Gemini, then assembles clips/images you provide into an MP4. It does not yet call Tencent Hunyuan automatically; that requires an available video-generation API and credentials.")
+st.caption("This version uses Gemini's website manually for script generation, so no API key is needed. It does not automatically control Gemini or Tencent Hunyuan. You generate the clips externally and upload them here for MP4 assembly.")
