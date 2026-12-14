@@ -1,0 +1,58 @@
+name: Render Roman concrete prototype
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "videos/roman-concrete-prototype.html"
+      - ".github/workflows/render-roman-prototype.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roman-prototype-render
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Givemotion
+        run: npm install --no-save givemotion@0.1.7
+
+      - name: Install browser runtime
+        run: npx givemotion install
+
+      - name: Check composition
+        run: npx givemotion check videos/roman-concrete-prototype.html
+
+      - name: Render vertical MP4
+        run: |
+          mkdir -p out
+          npx givemotion render videos/roman-concrete-prototype.html \
+            -o out/roman-concrete-prototype.mp4 \
+            --quality standard --fps 30 --workers 2
+
+      - name: Upload MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: roman-concrete-prototype
+          path: out/roman-concrete-prototype.mp4
+          if-no-files-found: error
+          retention-days: 7
